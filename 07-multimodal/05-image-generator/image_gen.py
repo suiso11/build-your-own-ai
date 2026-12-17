@@ -1,184 +1,160 @@
-"""Prompt-to-image generator: keyword scene spec -> seeded RGB drawing -> PPM (P6)."""
+"""Class-conditioned DDPM in torch for 8x8 single-channel shape images ("circle" vs "square")."""
 
-import hashlib
-import random
-import re
+import math
 
-PALETTE = {
-    "sky_top": (90, 150, 230),
-    "sky_bottom": (190, 220, 245),
-    "sun": (250, 210, 60),
-    "tree": (60, 150, 70),
-    "trunk": (110, 70, 40),
-    "circle": (220, 70, 70),
-    "square": (240, 130, 50),
-    "rect": (240, 130, 50),
-    "line": (230, 230, 230),
-    "gradient_top": (250, 140, 90),
-    "gradient_bottom": (60, 40, 120),
-    "night_top": (40, 44, 52),
-    "night_bottom": (90, 96, 110),
-}
-KEYWORDS = ("sky", "sun", "tree", "circle", "square", "rect", "line", "gradient")
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+IMAGE_SIZE = 8
+CLASSES = ("circle", "square")
+CLASS_TO_IDX = {name: index for index, name in enumerate(CLASSES)}
+TIMESTEPS = 20
 
 
-def prompt_seed(prompt):
-    """Stable 64-bit seed derived from the prompt (unlike built-in hash())."""
-    digest = hashlib.sha256(prompt.strip().lower().encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big")
+def cosine_schedule(timesteps=TIMESTEPS, s=0.008):
+    """Cosine noise schedule returning (betas, alphas, alpha_bars)."""
+    steps = timesteps + 1
+    positions = torch.linspace(0, timesteps, steps, dtype=torch.float32)
+    alpha_bars = torch.cos(((positions / timesteps) + s) / (1 + s) * math.pi / 2) ** 2
+    alpha_bars = alpha_bars / alpha_bars[0]
+    betas = torch.clamp(1 - alpha_bars[1:] / alpha_bars[:-1], min=1e-5, max=0.999)
+    alphas = 1.0 - betas
+    alpha_bars = torch.cumprod(alphas, dim=0)
+    return betas, alphas, alpha_bars
 
 
-class Image:
-    """RGB grid stored as a flat bytearray; supports shape drawing and PPM output."""
-
-    def __init__(self, width, height, background=(0, 0, 0)):
-        if width <= 0 or height <= 0:
-            raise ValueError("width and height must be positive")
-        self.width = width
-        self.height = height
-        self.pixels = bytearray(bytes(background) * (width * height))
-
-    def _set(self, x, y, color):
-        if 0 <= x < self.width and 0 <= y < self.height:
-            offset = (y * self.width + x) * 3
-            self.pixels[offset:offset + 3] = bytes(color)
-
-    def get(self, x, y):
-        offset = (y * self.width + x) * 3
-        return tuple(self.pixels[offset:offset + 3])
-
-    def fill_gradient(self, top, bottom):
-        for y in range(self.height):
-            t = y / (self.height - 1) if self.height > 1 else 0.0
-            color = tuple(round(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
-            for x in range(self.width):
-                self._set(x, y, color)
-
-    def draw_rect(self, x, y, width, height, color):
-        for yy in range(y, y + height):
-            for xx in range(x, x + width):
-                self._set(xx, yy, color)
-
-    def draw_circle(self, cx, cy, radius, color):
-        r2 = radius * radius
-        for yy in range(cy - radius, cy + radius + 1):
-            for xx in range(cx - radius, cx + radius + 1):
-                if (xx - cx) ** 2 + (yy - cy) ** 2 <= r2:
-                    self._set(xx, yy, color)
-
-    def draw_line(self, x0, y0, x1, y1, color):
-        dx = abs(x1 - x0)
-        dy = -abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err = dx + dy
-        while True:
-            self._set(x0, y0, color)
-            if x0 == x1 and y0 == y1:
-                break
-            e2 = 2 * err
-            if e2 >= dy:
-                err += dy
-                x0 += sx
-            if e2 <= dx:
-                err += dx
-                y0 += sy
-
-    def dominant_color(self):
-        counts = {}
-        for offset in range(0, len(self.pixels), 3):
-            color = tuple(self.pixels[offset:offset + 3])
-            counts[color] = counts.get(color, 0) + 1
-        return max(counts, key=counts.get)
-
-    def ppm_bytes(self):
-        header = f"P6\n{self.width} {self.height}\n255\n".encode("ascii")
-        return header + bytes(self.pixels)
-
-    def save_ppm(self, path):
-        with open(path, "wb") as file:
-            file.write(self.ppm_bytes())
+def make_shape_batch(labels, seed=0, size=IMAGE_SIZE, jitter=0.4):
+    """Generate jittered 8x8 shape images in [-1, 1] and their class labels."""
+    generator = torch.Generator().manual_seed(seed)
+    labels = torch.as_tensor(labels, dtype=torch.long)
+    count = labels.shape[0]
+    coords = torch.arange(size, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    cx = (size - 1) / 2.0 + (torch.rand(count, generator=generator) * 2 - 1) * jitter
+    cy = (size - 1) / 2.0 + (torch.rand(count, generator=generator) * 2 - 1) * jitter
+    scale = 0.95 + torch.rand(count, generator=generator) * 0.10
+    dx = xx.unsqueeze(0) - cx.view(count, 1, 1)
+    dy = yy.unsqueeze(0) - cy.view(count, 1, 1)
+    circle_r = (2.7 * scale).view(count, 1, 1)
+    square_half = (2.5 * scale).view(count, 1, 1)
+    circle = dx * dx + dy * dy <= circle_r ** 2
+    square = torch.maximum(dx.abs(), dy.abs()) <= square_half
+    mask = torch.where((labels == 0).view(count, 1, 1), circle, square)
+    images = (mask.float() * 2.0 - 1.0).reshape(count, size * size)
+    return images, labels
 
 
-def plan_scene(prompt, width=64, height=48):
-    """Turn prompt keywords + prompt-seeded RNG into a deterministic scene spec."""
-    tokens = re.findall(r"[a-z]+", prompt.lower())
-    rng = random.Random(prompt_seed(prompt))
-    if "sky" in tokens:
-        background = (PALETTE["sky_top"], PALETTE["sky_bottom"])
-    elif "gradient" in tokens:
-        background = (PALETTE["gradient_top"], PALETTE["gradient_bottom"])
-    else:
-        background = (PALETTE["night_top"], PALETTE["night_bottom"])
+class Denoiser(nn.Module):
+    """Small MLP denoiser conditioned on sinusoidal time embedding and a learned class embedding."""
 
-    shapes = []
-    for _ in range(2):
-        x0, y0 = rng.randrange(width), rng.randrange(height)
-        x1, y1 = rng.randrange(width), rng.randrange(height)
-        accent = (rng.randint(110, 200), rng.randint(110, 200), rng.randint(110, 200))
-        shapes.append(("line", x0, y0, x1, y1, accent))
+    def __init__(self, num_classes=len(CLASSES), hidden=128, time_dim=16):
+        super().__init__()
+        self.time_dim = time_dim
+        self.time_mlp = nn.Sequential(nn.Linear(time_dim, hidden), nn.SiLU())
+        self.class_embedding = nn.Embedding(num_classes, hidden)
+        self.input_proj = nn.Linear(IMAGE_SIZE * IMAGE_SIZE, hidden)
+        self.middle = nn.Linear(hidden, hidden)
+        self.output = nn.Linear(hidden, IMAGE_SIZE * IMAGE_SIZE)
 
-    if "sun" in tokens:
-        radius = max(2, int(min(width, height) * 0.14))
-        cx = int(width * (0.7 + rng.random() * 0.15))
-        cy = int(height * (0.18 + rng.random() * 0.1))
-        shapes.append(("circle", cx, cy, radius, PALETTE["sun"]))
+    def time_embedding(self, t):
+        half = self.time_dim // 2
+        frequencies = torch.exp(
+            torch.arange(half, dtype=torch.float32) * (-math.log(10000.0) / max(half - 1, 1))
+        )
+        angles = t.float().unsqueeze(1) * frequencies.unsqueeze(0)
+        return torch.cat([torch.sin(angles), torch.cos(angles)], dim=1)
 
-    if "tree" in tokens:
-        base = int(height * 0.8)
-        trunk_w = max(2, width // 16)
-        trunk_h = max(4, height // 4)
-        tx = int(width * (0.35 + rng.random() * 0.3))
-        shapes.append(("rect", tx - trunk_w // 2, base - trunk_h, trunk_w, trunk_h, PALETTE["trunk"]))
-        canopy_r = max(3, int(min(width, height) * 0.3))
-        cx = tx + rng.randint(-width // 20, width // 20)
-        shapes.append(("circle", cx, base - trunk_h, canopy_r, PALETTE["tree"]))
-
-    if "circle" in tokens:
-        radius = max(2, int(min(width, height) * 0.36))
-        cx = width // 2 + rng.randint(-width // 12, width // 12)
-        cy = height // 2 + rng.randint(-height // 12, height // 12)
-        shapes.append(("circle", cx, cy, radius, PALETTE["circle"]))
-
-    for keyword in ("square", "rect"):
-        if keyword in tokens:
-            side = max(2, int(min(width, height) * 0.3))
-            x = int(width * (0.35 + rng.random() * 0.3))
-            y = int(height * (0.35 + rng.random() * 0.3))
-            shapes.append(("rect", x, y, side, side, PALETTE[keyword]))
-
-    if "line" in tokens:
-        y = int(height * (0.4 + rng.random() * 0.2))
-        shapes.append(("line", 0, y, width - 1, y + rng.randint(-height // 8, height // 8), PALETTE["line"]))
-
-    return {
-        "prompt": prompt,
-        "width": width,
-        "height": height,
-        "seed": prompt_seed(prompt),
-        "keywords": [keyword for keyword in KEYWORDS if keyword in tokens],
-        "background": background,
-        "shapes": shapes,
-    }
+    def forward(self, x, t, y):
+        condition = self.time_mlp(self.time_embedding(t)) + self.class_embedding(y)
+        hidden = F.silu(self.input_proj(x) + condition)
+        hidden = F.silu(self.middle(hidden) + condition)
+        return self.output(hidden)
 
 
-def render_scene(scene):
-    """Draw a scene spec onto a fresh RGB image."""
-    image = Image(scene["width"], scene["height"])
-    image.fill_gradient(*scene["background"])
-    for shape in scene["shapes"]:
-        kind = shape[0]
-        if kind == "rect":
-            image.draw_rect(*shape[1:])
-        elif kind == "circle":
-            image.draw_circle(*shape[1:])
-        elif kind == "line":
-            image.draw_line(*shape[1:])
-        elif kind == "gradient":
-            image.fill_gradient(*shape[1:])
-    return image
+class DDPM:
+    """Class-conditioned denoising diffusion model on 8x8 images."""
+
+    def __init__(self, timesteps=TIMESTEPS, hidden=128, seed=0):
+        torch.manual_seed(seed)
+        self.timesteps = timesteps
+        self.betas, self.alphas, self.alpha_bars = cosine_schedule(timesteps)
+        self.model = Denoiser(hidden=hidden)
+        self.losses = []
+        self.trained = False
+
+    def train(self, steps=2500, batch_size=64, lr=3e-3, seed=0, num_per_class=128):
+        """Fit the denoiser with MSE noise prediction on synthetic jittered shapes."""
+        labels = torch.arange(len(CLASSES)).repeat_interleave(num_per_class)
+        images, labels = make_shape_batch(labels, seed=seed + 1)
+        generator = torch.Generator().manual_seed(seed)
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
+        self.model.train()
+        self.losses = []
+        for _ in range(steps):
+            index = torch.randint(0, images.shape[0], (batch_size,), generator=generator)
+            x0 = images[index]
+            y = labels[index]
+            t = torch.randint(0, self.timesteps, (batch_size,), generator=generator)
+            noise = torch.randn(x0.shape, generator=generator)
+            alpha_bar = self.alpha_bars[t].unsqueeze(1)
+            x_t = alpha_bar.sqrt() * x0 + (1.0 - alpha_bar).sqrt() * noise
+            predicted = self.model(x_t, t, y)
+            loss = F.mse_loss(predicted, noise)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            self.losses.append(loss.item())
+        self.model.eval()
+        self.trained = True
+        return self
+
+    @torch.no_grad()
+    def sample(self, class_name, seed=0):
+        """Sample an 8x8 grid in [0, 1] for the given class from seeded Gaussian noise."""
+        if class_name not in CLASS_TO_IDX:
+            raise ValueError(f"unknown class: {class_name!r}")
+        self.model.eval()
+        generator = torch.Generator().manual_seed(seed)
+        label = torch.tensor([CLASS_TO_IDX[class_name]], dtype=torch.long)
+        x = torch.randn(1, IMAGE_SIZE * IMAGE_SIZE, generator=generator)
+        for t in reversed(range(self.timesteps)):
+            step = torch.tensor([t], dtype=torch.long)
+            eps = self.model(x, step, label)
+            alpha_t = self.alphas[t]
+            alpha_bar_t = self.alpha_bars[t]
+            beta_t = self.betas[t]
+            alpha_bar_prev = self.alpha_bars[t - 1] if t > 0 else torch.tensor(1.0)
+            x0 = ((x - (1.0 - alpha_bar_t).sqrt() * eps) / alpha_bar_t.sqrt()).clamp(-1.0, 1.0)
+            mean = (
+                alpha_bar_prev.sqrt() * beta_t / (1.0 - alpha_bar_t) * x0
+                + alpha_t.sqrt() * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t) * x
+            )
+            if t > 0:
+                variance = beta_t * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t)
+                x = mean + variance.sqrt() * torch.randn(x.shape, generator=generator)
+            else:
+                x = mean
+        return ((x.reshape(IMAGE_SIZE, IMAGE_SIZE) + 1.0) / 2.0).clamp(0.0, 1.0)
 
 
-def generate(prompt, width=64, height=48):
-    """Generate a deterministic RGB image for a text prompt."""
-    return render_scene(plan_scene(prompt, width, height))
+def to_ppm_bytes(grid):
+    """Serialize an HxW single-channel grid in [0, 1] (tensor or nested list) to binary PPM (P6)."""
+    tensor = torch.as_tensor(grid, dtype=torch.float32)
+    if tensor.dim() != 2:
+        raise ValueError("grid must be 2D")
+    height, width = tensor.shape
+    values = (tensor.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+    rgb = values.unsqueeze(-1).expand(height, width, 3).reshape(-1).tolist()
+    header = f"P6\n{width} {height}\n255\n".encode("ascii")
+    return header + bytes(rgb)
+
+
+def save_ppm(grid, path):
+    with open(path, "wb") as file:
+        file.write(to_ppm_bytes(grid))
+
+
+def train_ddpm(steps=2500, seed=0):
+    """Convenience: return a trained DDPM."""
+    return DDPM(seed=seed).train(steps=steps, seed=seed)

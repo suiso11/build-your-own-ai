@@ -2,68 +2,68 @@ import os
 import tempfile
 import unittest
 
-import image_gen
+import torch
+
+import image_gen as ig
 
 
 class ImageGenTests(unittest.TestCase):
-    def test_ppm_header_and_dimensions(self):
-        image = image_gen.generate("sky sun", 32, 24)
-        data = image.ppm_bytes()
-        header = b"P6\n32 24\n255\n"
+    @classmethod
+    def setUpClass(cls):
+        cls.model = ig.DDPM(seed=0)
+        cls.initial_weight = cls.model.model.input_proj.weight.detach().clone()
+        cls.model.train(steps=2500, seed=0)
+        cls.circle_samples = [cls.model.sample("circle", seed=seed) for seed in range(6)]
+        cls.square_samples = [cls.model.sample("square", seed=seed) for seed in range(6)]
+
+    def test_training_updates_weights_and_reduces_loss(self):
+        self.assertTrue(self.model.trained)
+        self.assertEqual(len(self.model.losses), 2500)
+        self.assertFalse(torch.allclose(self.initial_weight, self.model.model.input_proj.weight))
+        first = sum(self.model.losses[:20]) / 20
+        last = sum(self.model.losses[-20:]) / 20
+        self.assertLess(last, first * 0.6)
+
+    def test_sample_shape_and_value_range(self):
+        grid = self.circle_samples[0]
+        self.assertEqual(tuple(grid.shape), (ig.IMAGE_SIZE, ig.IMAGE_SIZE))
+        self.assertGreaterEqual(grid.min().item(), 0.0)
+        self.assertLessEqual(grid.max().item(), 1.0)
+        self.assertGreater(grid.max().item() - grid.min().item(), 0.5)
+
+    def test_sampling_is_deterministic_for_same_seed(self):
+        first = self.model.sample("circle", seed=7)
+        second = self.model.sample("circle", seed=7)
+        self.assertTrue(torch.equal(first, second))
+        self.assertFalse(torch.equal(first, self.model.sample("circle", seed=8)))
+
+    def test_class_conditioning_changes_samples(self):
+        circle_mean = torch.stack(self.circle_samples).mean(dim=0)
+        square_mean = torch.stack(self.square_samples).mean(dim=0)
+        difference = (circle_mean - square_mean).abs().mean().item()
+        self.assertGreater(difference, 0.04)
+        same_seed_gap = (self.circle_samples[0] - self.square_samples[0]).abs().mean().item()
+        self.assertGreater(same_seed_gap, 0.03)
+        self.assertFalse(torch.allclose(circle_mean, square_mean, atol=0.01))
+
+    def test_ppm_output(self):
+        grid = self.circle_samples[0]
+        data = ig.to_ppm_bytes(grid)
+        header = b"P6\n8 8\n255\n"
         self.assertTrue(data.startswith(header))
-        self.assertEqual(len(data), len(header) + 32 * 24 * 3)
+        self.assertEqual(len(data), len(header) + 8 * 8 * 3)
+        self.assertEqual(ig.to_ppm_bytes(grid.tolist()), data)
         with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "out.ppm")
-            image.save_ppm(path)
+            path = os.path.join(folder, "sample.ppm")
+            ig.save_ppm(grid, path)
             with open(path, "rb") as file:
                 self.assertEqual(file.read(), data)
 
-    def test_same_prompt_is_deterministic(self):
-        first = image_gen.generate("circle tree", 32, 24)
-        second = image_gen.generate("circle tree", 32, 24)
-        self.assertEqual(first.pixels, second.pixels)
-        self.assertEqual(first.dominant_color(), second.dominant_color())
-
-    def test_different_prompt_changes_pixels(self):
-        self.assertNotEqual(
-            image_gen.generate("meadow", 32, 24).pixels,
-            image_gen.generate("harbor", 32, 24).pixels,
-        )
-
-    def test_keywords_change_dominant_colors(self):
-        circle = image_gen.generate("circle", 32, 24)
-        tree = image_gen.generate("tree", 32, 24)
-        self.assertEqual(circle.dominant_color(), image_gen.PALETTE["circle"])
-        self.assertEqual(tree.dominant_color(), image_gen.PALETTE["tree"])
-        self.assertNotEqual(circle.dominant_color(), tree.dominant_color())
-
-    def test_sky_and_sun_keywords(self):
-        sky = image_gen.generate("sky sun", 32, 24)
-        dark = image_gen.generate("night", 32, 24)
-
-        def average_blue(image):
-            total = sum(image.get(x, y)[2] for y in range(image.height) for x in range(image.width))
-            return total / (image.width * image.height)
-
-        self.assertGreater(average_blue(sky), average_blue(dark))
-        sun = image_gen.PALETTE["sun"]
-        yellow = sum(1 for y in range(sky.height) for x in range(sky.width) if sky.get(x, y) == sun)
-        self.assertGreater(yellow, 10)
-
-    def test_scene_spec_is_seeded_and_keyword_driven(self):
-        scene = image_gen.plan_scene("Sun and CIRCLE", 32, 24)
-        again = image_gen.plan_scene("sun and circle", 32, 24)
-        self.assertEqual(scene["keywords"], ["sun", "circle"])
-        self.assertEqual(scene["seed"], image_gen.prompt_seed("sun and circle"))
-        self.assertEqual(scene["shapes"], again["shapes"])
-
-    def test_drawing_clips_at_canvas_edges(self):
-        image = image_gen.Image(8, 8)
-        image.draw_circle(0, 0, 5, (255, 0, 0))
-        image.draw_rect(-3, -3, 5, 5, (0, 255, 0))
-        image.draw_line(-4, 8, 12, -2, (0, 0, 255))
-        self.assertEqual(image.get(0, 0), (0, 255, 0))
-        self.assertEqual(len(image.pixels), 8 * 8 * 3)
+    def test_unknown_class_and_invalid_grid(self):
+        with self.assertRaises(ValueError):
+            self.model.sample("triangle", seed=0)
+        with self.assertRaises(ValueError):
+            ig.to_ppm_bytes([0.1, 0.2, 0.3])
 
 
 if __name__ == "__main__":
