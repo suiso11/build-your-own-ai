@@ -46,6 +46,21 @@ class ImageGenTests(unittest.TestCase):
         self.assertGreater(same_seed_gap, 0.03)
         self.assertFalse(torch.allclose(circle_mean, square_mean, atol=0.01))
 
+    def test_samples_match_requested_class_prototype(self):
+        labels = torch.arange(len(ig.CLASSES)).repeat_interleave(128)
+        train_images, train_labels = ig.make_shape_batch(labels, seed=1)
+        train_images = (train_images + 1.0) / 2.0
+        means = [train_images[train_labels == c].mean(0).reshape(8, 8)
+                 for c in range(len(ig.CLASSES))]
+        for class_idx, class_name in enumerate(ig.CLASSES):
+            closer = 0
+            for seed in range(6):
+                sample = self.model.sample(class_name, seed=seed)
+                own = ((sample - means[class_idx]) ** 2).mean()
+                other = ((sample - means[1 - class_idx]) ** 2).mean()
+                closer += own < other
+            self.assertGreaterEqual(closer, 5, f"{class_name}: {closer}/6")
+
     def test_ppm_output(self):
         grid = self.circle_samples[0]
         data = ig.to_ppm_bytes(grid)
