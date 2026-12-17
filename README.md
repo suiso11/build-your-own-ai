@@ -1,6 +1,25 @@
-# from-scratch-ai
+# build-your-own-ai
 
-LLM / AI をゼロから作るためのプロジェクト置き場。各ディレクトリはまだ空。
+LLM / AI の構成要素をゼロから実装したまま保存するポートフォリオ。トークナイザー、Transformer、学習手法、推論エンジン、エージェント、RAG、評価、マルチモーダル、アプリまで全 58 プロジェクト。各プロジェクトは独立した小さい実装とテストを持つ。
+
+- 実装: 58 / 58、テスト: 305 件（全 58 プロジェクトで pass）
+- ベース: 大半は Python 標準ライブラリのみ。Transformer / GPT-2 / 埋め込み / MoE / VLM / 画像生成は PyTorch（CPU）
+- 構成: カテゴリごとに連番ディレクトリ、`*.py` が本体、`test_*.py` が unittest
+
+## 動かす
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+# 例: BPE トークナイザーのテスト
+cd 01-foundations/01-bpe-tokenizer
+../../.venv/bin/python -m unittest discover -v
+```
+
+PyTorch 以外のプロジェクトは `python3` でも動く。
+
+## プロジェクト一覧
 
 | カテゴリ | プロジェクト |
 | --- | --- |
@@ -12,3 +31,7 @@ LLM / AI をゼロから作るためのプロジェクト置き場。各ディ�
 | 06-eval-safety | [評価ハーネス](06-eval-safety/01-eval-harness) / [LLM-as-a-judge](06-eval-safety/02-llm-as-judge) / [ベンチマーク](06-eval-safety/03-benchmark) / [ガードレール](06-eval-safety/04-guardrails) / [プロンプトインジェクション検出器](06-eval-safety/05-prompt-injection-detector) / [レッドチーミングツール](06-eval-safety/06-red-teaming-tool) / [オブザーバビリティダッシュボード](06-eval-safety/07-observability-dashboard) / [AI コードレビュアー](06-eval-safety/08-ai-code-reviewer) |
 | 07-multimodal | [音声認識パイプライン](07-multimodal/01-asr-pipeline) / [音声合成モデル](07-multimodal/02-tts-model) / [音声エージェント](07-multimodal/03-voice-agent) / [拡散モデル](07-multimodal/04-diffusion-model) / [画像生成器](07-multimodal/05-image-generator) / [動画キャプションモデル](07-multimodal/06-video-captioning) / [視覚言語モデル](07-multimodal/07-vlm) |
 | 08-apps | [ローカル AI アシスタント](08-apps/01-local-ai-assistant) / [オンデバイスモデル（モバイル）](08-apps/02-on-device-mobile-model) / [AI アプリビルダー](08-apps/03-ai-app-builder) / [オートコンプリート](08-apps/04-autocomplete) |
+
+## 注意
+
+各プロジェクトは仕組みを理解するための小規模実装。実運用向けの精度・性能・スケールは対象外。
